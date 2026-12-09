@@ -1,0 +1,79 @@
+# Bulletin AROME du soir : chaque après-midi, prévision de la nuit au point de la commune de test (Loudes), calculée
+# depuis les paquets AROME 0,025° de meteo.data.gouv.fr (Météo-France, Licence Ouverte), puis remise au service d'envoi
+# (URL et jeton : secrets du dépôt), qui vérifie ensuite la réception du courriel.
+#
+# Source : ce fichier est publié tel quel depuis le dépôt de travail (privé) par `depot_public.py publier` ; ne pas le
+# modifier ici. Pourquoi un dépôt public (tâche 6217, 9/12/2026) : les coureurs standard de GitHub y sont gratuits ;
+# dans le dépôt privé, chaque minute entamait le forfait du compte puis se facturait jusqu'à une limite que l'agent ne
+# peut ni lire ni régler. Pourquoi pas Cloudflare : décompresser un champ AROME (CCSDS) coûte 113 ms de processeur,
+# contre 10 ms par passage sur l'offre gratuite de Workers. Pourquoi pas Apps Script seul : un paquet AROME pèse 55 Mo,
+# au-delà des 50 Mo d'une réponse UrlFetch. Toujours un coureur de GitHub, jamais un exécuteur local (Mac éteint la nuit).
+#
+# Marche et arrêt : variable du dépôt HL10_BULLETIN. `gh variable set HL10_BULLETIN --body actif -R <dépôt>` ;
+# arrêt : `gh variable delete HL10_BULLETIN -R <dépôt>` (job écarté par `if`, aucun coureur démarré). Une copie (fork)
+# ne tourne jamais : le job exige aussi le nom du dépôt d'origine.
+# Dépôt public : un workflow planifié est désactivé après 60 jours sans activité du dépôt ; la relance est une vraie
+# publication (`depot_public.py publier`) ou `gh workflow enable bulletin-hl10.yml -R <dépôt>`, jamais un commit factice.
+#
+# Deux créneaux (l'ordonnanceur de GitHub en saute) ; au plus environ 2 × 2 minutes par jour. Pas de job de garde : le
+# service n'envoie qu'une fois par commune et par nuit (verrou et registre), le second créneau ne fait que revérifier.
+# Passages sérialisés (concurrency). Témoins, dans le nom de l'artefact, publié même en cas d'échec (`execution.json`
+# écrit au premier pas, avant le checkout : l'artefact existe toujours) : `-execute` (le passage a tourné), `-transmis`
+# (envoi accepté), `-recu` (bulletin complet retrouvé dans la boîte de test, seul jour livré). Relevé, depuis le dépôt
+# de travail : `python bulletin_hl10.py releve` ; il ne compte que les exécutions `schedule` sur main.
+# Artefacts et journaux d'un dépôt public sont lisibles par tous : ils ne contiennent que le bulletin (données publiques)
+# et les témoins, jamais d'adresse (l'adresse de test vit dans les propriétés du service d'envoi).
+name: Bulletin HL10
+
+on:
+  schedule:
+    - cron: "40 12 * * *"  # 13 h 40 à Paris en hiver : réseau de 6 h UTC publié vers 10 h - 12 h UTC
+    - cron: "10 14 * * *"  # rattrapage
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bulletin-hl10
+  cancel-in-progress: false
+
+jobs:
+  bulletin:
+    if: github.repository == 'maoxor/bulletin-nuit-arome' && vars.HL10_BULLETIN == 'actif'
+    name: Calcul, envoi et réception du bulletin
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # Témoin daté écrit avant tout autre pas : un échec au checkout, à l'installation ou au calcul laisse quand même
+      # l'artefact `-execute`. Il dit aussi l'événement et la branche : seule une exécution planifiée de main fait preuve.
+      - name: Jour du bulletin et témoin d'exécution
+        id: jour
+        env:
+          EVENEMENT: ${{ github.event_name }}
+          BRANCHE: ${{ github.ref_name }}
+          EXECUTION: ${{ github.run_id }}
+        run: |
+          jour="$(TZ=Europe/Paris date +%Y-%m-%d)"
+          echo "valeur=$jour" >> "$GITHUB_OUTPUT"
+          printf '{"jour":"%s","debut":"%s","execution":"%s","evenement":"%s","branche":"%s"}\n' \
+            "$jour" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$EXECUTION" "$EVENEMENT" "$BRANCHE" > "$RUNNER_TEMP/execution.json"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      - name: Calcul (AROME au point de Loudes)
+        run: |
+          uv run --no-project --python 3.12 --with eccodes --with eccodeslib python bulletin_hl10.py calculer --sortie "$RUNNER_TEMP/bulletin.json"
+          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['texte'])" "$RUNNER_TEMP/bulletin.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Envoi et vérification de la réception (service d'envoi)
+        id: livrer
+        env:
+          HL10_SERVICE_URL: ${{ secrets.HL10_SERVICE_URL }}
+          HL10_SERVICE_JETON: ${{ secrets.HL10_SERVICE_JETON }}
+        run: python3 bulletin_hl10.py livrer "$RUNNER_TEMP/bulletin.json" --temoin "$RUNNER_TEMP/temoin.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ steps.livrer.outputs.artefact || format('bulletin-hl10-{0}-execute', steps.jour.outputs.valeur) }}
+          path: ${{ runner.temp }}/*.json
+          if-no-files-found: error
+          retention-days: 90
