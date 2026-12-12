@@ -618,7 +618,7 @@ def lancement_de_la_sonde(runs, declenchement):
 
 
 def executions_automatiques(runs, declenchements):
-    """Numéros des exécutions de `main` lancées sans personne : planifiées, ou rapprochées d'un lancement de la sonde."""
+    """Exécutions de `main` lancées sans personne : planifiées, ou rapprochées d'un lancement de la sonde."""
     planifiees = {r["id"] for r in runs if r.get("head_branch") == "main" and r.get("event") == "schedule"}
     sonde = {r["id"] for d in declenchements if (r := lancement_de_la_sonde(runs, d))}
     return planifiees | sonde
@@ -640,10 +640,10 @@ def ponctualite(runs, temoins, declenchements, debut, fin):
             lancement = {"execution": r["id"], "declenche_a": _paris(declenchement["le"]).strftime("%H:%M"),
                          "cree_a": _paris(r["created_at"]).strftime("%H:%M"), "demarre_a": demarre.strftime("%H:%M"),
                          "retard_min": max(0, int((demarre - creneau).total_seconds() // 60))}  # fmt: skip
+        planifiees = [(x, _paris(x.get("run_started_at") or x["created_at"])) for x in runs
+                      if x.get("event") == "schedule" and x.get("head_branch") == "main"]  # fmt: skip
         matin = [{"execution": x["id"], "origine": "schedule", "demarre_a": h.strftime("%H:%M")}
-                 for x in sorted(runs, key=lambda x: x["created_at"])
-                 if x.get("event") == "schedule" and x.get("head_branch") == "main"
-                 and (h := _paris(x.get("run_started_at") or x["created_at"])).date() == jour and h < creneau]  # fmt: skip
+                 for x, h in sorted(planifiees, key=lambda xh: xh[1]) if h.date() == jour and h < creneau]  # fmt: skip
         du_jour = [t for t in temoins if t.get("jour") == jour.isoformat()]
         envois = [datetime.fromtimestamp(t["envoye_le"] / 1000, PARIS) for t in du_jour if t.get("envoye_le")]
         envoi = min(envois) if envois else None
@@ -683,8 +683,13 @@ def temoin_de_l_artefact(artefact):
         if "temoin.json" not in z.namelist():
             return None
         t = json.loads(z.read("temoin.json"))
-    return {"execution": (artefact.get("workflow_run") or {}).get("id"), "jour": t.get("nuit"),
-            "transport": t.get("transport"), "reception": t.get("reception"), "envoye_le": t.get("envoye_le")}
+    return {
+        "execution": (artefact.get("workflow_run") or {}).get("id"),
+        "jour": t.get("nuit"),
+        "transport": t.get("transport"),
+        "reception": t.get("reception"),
+        "envoye_le": t.get("envoye_le"),
+    }
 
 
 def main(argv=None):
@@ -716,8 +721,10 @@ def main(argv=None):
         artefacts = gh(f"repos/{DEPOT_PUBLIC}/actions/artifacts?per_page=100",
                        f'.artifacts[] | select(.name | startswith("{PREFIXE_ARTEFACT}")) | {{id, name, expired, '
                        "created_at, workflow_run}")  # fmt: skip
-        runs = gh(f"repos/{DEPOT_PUBLIC}/actions/workflows/bulletin-hl10.yml/runs?branch=main&per_page=100",
-                  ".workflow_runs[] | {id, event, display_title, head_branch, created_at, run_started_at, conclusion}")
+        runs = gh(
+            f"repos/{DEPOT_PUBLIC}/actions/workflows/bulletin-hl10.yml/runs?branch=main&per_page=100",
+            ".workflow_runs[] | {id, event, display_title, head_branch, created_at, run_started_at, conclusion}",
+        )
         declenchements = lire_declenchements()
         if a.commande == "ponctualite":
             fin = datetime.now(PARIS).date()
