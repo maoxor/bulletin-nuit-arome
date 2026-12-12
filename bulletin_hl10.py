@@ -17,7 +17,7 @@ contre 10 ms par passage sur l'offre gratuite de Workers. Le README du dossier d
 Usage (eccodes : `uv pip install eccodes eccodeslib` ; aucun autre paquet) :
   python bulletin_hl10.py calculer [--commune loudes] [--nuit AAAA-MM-JJ] [--sortie bulletin.json]
   python bulletin_hl10.py livrer bulletin.json [--temoin temoin.json]   (HL10_SERVICE_URL, HL10_SERVICE_JETON)
-  python bulletin_hl10.py ponctualite [--depuis AAAA-MM-JJ]   (gh connecté ; lancement et livraison par jour, 7095)
+  python bulletin_hl10.py ponctualite [--depuis AAAA-MM-JJ] [--exiger-cinq-jours]   (gh connecté ; 7095, 7376)
 """
 
 import argparse
@@ -590,11 +590,15 @@ def releve_livraisons(artefacts, aujourd_hui, adresse_masquee="", preuve="", *, 
 # deux jours de suite. La sonde de disponibilité lance désormais le workflow à 13:45 (Paris) par `workflow_dispatch`,
 # entrée `origine: sonde`, que le titre de l'exécution porte (« Bulletin HL10 (sonde) »). Relecture Codex de 7095 : le
 # titre seul ne prouve rien (un lancement manuel peut porter `origine=sonde`) ; une exécution n'est « de la sonde » que
-# rapprochée d'un lancement accepté par la sonde (`declenchements` de son /api/etat), et l'heure de livraison est celle
-# de l'ENVOI INITIAL rendue par le service d'envoi (`envoye_le`), jamais celle de l'artefact d'une revérification.
+# si son identifiant est celui que GitHub a rendu à la sonde au lancement (`execution` des `declenchements` de son
+# /api/etat, tâche 7376), et l'heure de livraison est celle de l'ENVOI INITIAL rendue par le service d'envoi
+# (`envoye_le`), jamais celle de l'artefact d'une revérification. Avant le premier lot (6368) : cinq jours consécutifs
+# à l'heure après activation, jours sans départ comptés comme des échecs (`pret_pour_lot`, tâche 7376).
 CRENEAU = time(13, 45)  # lancement de la sonde (`heure_declenchement` du témoin HL10-BULLETIN)
-LIMITE_PONCTUELLE = time(15, 0)  # premier contrôle de la sonde (`heure_debut` du témoin HL10-BULLETIN)
-RAPPROCHEMENT = (timedelta(seconds=-60), timedelta(minutes=10))  # création de l'exécution autour du lancement accepté
+# Premier contrôle de la sonde (`heure_debut` du témoin HL10-BULLETIN) ; aussi la fin de la fenêtre réservée à la
+# sonde : une exécution planifiée partie avant n'envoie rien quand la sonde lance (garde du workflow, `1500`, 7376).
+LIMITE_PONCTUELLE = time(15, 0)
+JOURS_EXIGES = 5  # jours consécutifs à l'heure après activation avant le premier lot (6368)
 SONDE_ETAT = "https://sonde-disponibilite.portefeuille-ia.workers.dev/api/etat"
 RELEVE_PONCTUALITE = RELEVE.parent / "ponctualite-bulletin.json"
 
@@ -604,15 +608,15 @@ def _paris(iso):
 
 
 def lancement_de_la_sonde(runs, declenchement):
-    """Exécution `workflow_dispatch` de main, titrée « (sonde) », créée dans la fenêtre du lancement accepté."""
-    if not declenchement or not declenchement.get("ok"):
+    """Exécution `workflow_dispatch` de main dont l'identifiant est celui que GitHub a rendu à la sonde au lancement
+    (`execution`, `return_run_details`). Tâche 7376 (relecture Codex) : le titre et la fenêtre ne suffisent pas, un
+    lancement manuel titré « (sonde) » une seconde avant le vrai était retenu ; sans identifiant, rien n'est
+    attribué."""
+    if not declenchement or not declenchement.get("ok") or not declenchement.get("execution"):
         return None
-    le = _paris(declenchement["le"])
-    for r in sorted(runs, key=lambda r: r["created_at"]):
-        ecart = _paris(r["created_at"]) - le
-        if (r.get("event") == "workflow_dispatch" and r.get("head_branch") == "main"
-                and (r.get("display_title") or "").endswith("(sonde)")
-                and RAPPROCHEMENT[0] <= ecart <= RAPPROCHEMENT[1]):  # fmt: skip
+    for r in runs:
+        if (r["id"] == declenchement["execution"] and r.get("event") == "workflow_dispatch"
+                and r.get("head_branch") == "main"):  # fmt: skip
             return r
     return None
 
@@ -654,9 +658,31 @@ def ponctualite(runs, temoins, declenchements, debut, fin):
                       "envoi_initial_a": envoi.strftime("%H:%M") if envoi else None, "recu": recu,
                       "a_l_heure": a_l_heure})  # fmt: skip
         jour += timedelta(days=1)
+    activation = next((i for i, j in enumerate(jours) if j["lancement"]), None)
+    serie = 0
+    if activation is not None:
+        for j in reversed(jours[activation:]):
+            if not j["a_l_heure"]:
+                break
+            serie += 1
     return {"tache": 7095, "creneau": CRENEAU.strftime("%H:%M"), "limite": LIMITE_PONCTUELLE.strftime("%H:%M"),
             "jours_mesures": len(jours), "lancements_sonde": sum(bool(j["lancement"]) for j in jours),
-            "a_l_heure": sum(j["a_l_heure"] for j in jours), "jours": jours}  # fmt: skip
+            "a_l_heure": sum(j["a_l_heure"] for j in jours),
+            "activation": jours[activation]["jour"] if activation is not None else None,
+            "jours_depuis_activation": len(jours) - activation if activation is not None else 0,
+            "serie_a_l_heure": serie, "jours_exiges": JOURS_EXIGES, "pret_pour_lot": serie >= JOURS_EXIGES,
+            "jours": jours}  # fmt: skip
+
+
+def dernier_jour_clos(maintenant):
+    """Dernier jour de Paris dont la fenêtre de la sonde est close (15:00) : le jour courant n'est jugé qu'après."""
+    maintenant = maintenant.astimezone(PARIS)
+    return maintenant.date() if maintenant.time() >= LIMITE_PONCTUELLE else maintenant.date() - timedelta(days=1)
+
+
+def code_de_sortie(mesure, exiger):
+    """`--exiger-cinq-jours` (condition du premier lot 6368) : 1 tant que la série n'est pas atteinte."""
+    return 1 if exiger and not mesure["pret_pour_lot"] else 0
 
 
 def lire_declenchements(adresse=SONDE_ETAT, ouvrir=urllib.request.urlopen):
@@ -708,7 +734,17 @@ def main(argv=None):
     r.add_argument("--adresse-masquee", default="", help="adresse de test masquée (e…@…), jamais en clair")
     r.add_argument("--preuve", default="", help="copie reçue du bulletin, fichier de releves/")
     t = sous.add_parser("ponctualite", help="écrit releves/ponctualite-bulletin.json (lancement et livraison par jour)")
-    t.add_argument("--depuis", type=date.fromisoformat, default=None, help="premier jour mesuré (défaut : J-4)")
+    t.add_argument(
+        "--depuis",
+        type=date.fromisoformat,
+        default=None,
+        help="premier jour mesuré (défaut : dernier jour clos moins 13 jours)",
+    )
+    t.add_argument(
+        "--exiger-cinq-jours",
+        action="store_true",
+        help="sortie 1 tant que manquent cinq jours consécutifs à l'heure après activation (lot 6368)",
+    )
     a = p.parse_args(argv)
     if a.commande in ("releve", "ponctualite"):
         import subprocess  # seulement pour le relevé
@@ -727,15 +763,15 @@ def main(argv=None):
         )
         declenchements = lire_declenchements()
         if a.commande == "ponctualite":
-            fin = datetime.now(PARIS).date()
-            debut = a.depuis or fin - timedelta(days=4)
+            fin = dernier_jour_clos(datetime.now(PARIS))
+            debut = a.depuis or fin - timedelta(days=13)
             temoins = [t for art in artefacts if not art.get("expired") and (m := _NOM.match(art["name"]))
                        and debut.isoformat() <= m.group(1) <= fin.isoformat()
                        and (t := temoin_de_l_artefact(art))]  # fmt: skip
             mesure = ponctualite(runs, temoins, declenchements, debut, fin)
             RELEVE_PONCTUALITE.write_text(json.dumps(mesure, ensure_ascii=False, indent=1) + "\n")
             print(json.dumps(mesure, ensure_ascii=False))
-            return 0
+            return code_de_sortie(mesure, a.exiger_cinq_jours)
         releve = releve_livraisons(artefacts, datetime.now(PARIS).date(), a.adresse_masquee, a.preuve,
                                    executions_planifiees=executions_automatiques(runs, declenchements))  # fmt: skip
         RELEVE.write_text(json.dumps(releve, ensure_ascii=False, indent=1) + "\n")

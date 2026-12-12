@@ -31,8 +31,8 @@ run-name: Bulletin HL10${{ inputs.origine && format(' ({0})', inputs.origine) ||
 
 on:
   schedule:
-    - cron: "40 12 * * *"  # 13 h 40 à Paris en hiver : réseau de 6 h UTC publié vers 10 h - 12 h UTC
-    - cron: "10 14 * * *"  # rattrapage
+    - cron: "40 12 * * *"  # 13 h 40 à Paris en hiver : réseau de 6 h UTC publié vers 10 h - 12 h UTC (écarté si sonde)
+    - cron: "10 14 * * *"  # rattrapage ; secours après la fenêtre de la sonde (15 h 10 à Paris)
   workflow_dispatch:
     inputs:
       origine:
@@ -64,16 +64,18 @@ jobs:
           EXECUTION: ${{ github.run_id }}
           # Tâche 7095 (relecture Codex) : quand la sonde lance le bulletin à 13:45 (variable du dépôt HL10_LANCEUR =
           # « sonde », posée par l'agent une fois le jeton du déclencheur en place), une exécution planifiée partie
-          # avant 13:40 (Paris) est un créneau de la veille retardé par GitHub : elle n'envoie rien, sinon le bulletin
-          # partirait le matin et le lancement de 13:45 ne ferait que revérifier. Sans la variable, rien ne change.
+          # avant 15:00 (Paris) n'envoie rien : créneau de la veille retardé par GitHub (vers 7 h), ou créneau de
+          # 12:40 UTC (13:40 à Paris en hiver), qui passait avant la sonde (tâche 7376). La fenêtre de 13:45 à 15:00
+          # est à la sonde (15:00 = son premier contrôle) ; le créneau de 14:10 UTC (15:10) reste le secours. Sans la
+          # variable, rien ne change.
           LANCEUR: ${{ vars.HL10_LANCEUR }}
         run: |
           jour="$(TZ=Europe/Paris date +%Y-%m-%d)"
           echo "valeur=$jour" >> "$GITHUB_OUTPUT"
           ecarte=non
-          if [ "$EVENEMENT" = schedule ] && [ "$LANCEUR" = sonde ] && [ "$(TZ=Europe/Paris date +%H%M)" -lt 1340 ]; then
+          if [ "$EVENEMENT" = schedule ] && [ "$LANCEUR" = sonde ] && [ "$(TZ=Europe/Paris date +%H%M)" -lt 1500 ]; then
             ecarte=oui
-            echo "Créneau retardé parti avant 13:40 (Paris) : rien n'est envoyé, la sonde lance le bulletin à 13:45." >> "$GITHUB_STEP_SUMMARY"
+            echo "Créneau planifié parti avant 15:00 (Paris) : rien n'est envoyé, la sonde lance le bulletin à 13:45." >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "ecarte=$ecarte" >> "$GITHUB_OUTPUT"
           printf '{"jour":"%s","debut":"%s","execution":"%s","evenement":"%s","branche":"%s","ecarte":"%s"}\n' \
