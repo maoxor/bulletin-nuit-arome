@@ -62,19 +62,34 @@ jobs:
           EVENEMENT: ${{ github.event_name }}
           BRANCHE: ${{ github.ref_name }}
           EXECUTION: ${{ github.run_id }}
+          # Tâche 7095 (relecture Codex) : quand la sonde lance le bulletin à 13:45 (variable du dépôt HL10_LANCEUR =
+          # « sonde », posée par l'agent une fois le jeton du déclencheur en place), une exécution planifiée partie
+          # avant 13:40 (Paris) est un créneau de la veille retardé par GitHub : elle n'envoie rien, sinon le bulletin
+          # partirait le matin et le lancement de 13:45 ne ferait que revérifier. Sans la variable, rien ne change.
+          LANCEUR: ${{ vars.HL10_LANCEUR }}
         run: |
           jour="$(TZ=Europe/Paris date +%Y-%m-%d)"
           echo "valeur=$jour" >> "$GITHUB_OUTPUT"
-          printf '{"jour":"%s","debut":"%s","execution":"%s","evenement":"%s","branche":"%s"}\n' \
-            "$jour" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$EXECUTION" "$EVENEMENT" "$BRANCHE" > "$RUNNER_TEMP/execution.json"
+          ecarte=non
+          if [ "$EVENEMENT" = schedule ] && [ "$LANCEUR" = sonde ] && [ "$(TZ=Europe/Paris date +%H%M)" -lt 1340 ]; then
+            ecarte=oui
+            echo "Créneau retardé parti avant 13:40 (Paris) : rien n'est envoyé, la sonde lance le bulletin à 13:45." >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "ecarte=$ecarte" >> "$GITHUB_OUTPUT"
+          printf '{"jour":"%s","debut":"%s","execution":"%s","evenement":"%s","branche":"%s","ecarte":"%s"}\n' \
+            "$jour" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$EXECUTION" "$EVENEMENT" "$BRANCHE" "$ecarte" > "$RUNNER_TEMP/execution.json"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.jour.outputs.ecarte != 'oui'
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        if: steps.jour.outputs.ecarte != 'oui'
       - name: Calcul (AROME au point de Loudes)
+        if: steps.jour.outputs.ecarte != 'oui'
         run: |
           uv run --no-project --python 3.12 --with eccodes --with eccodeslib python bulletin_hl10.py calculer --sortie "$RUNNER_TEMP/bulletin.json"
           python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['texte'])" "$RUNNER_TEMP/bulletin.json" >> "$GITHUB_STEP_SUMMARY"
       - name: Envoi et vérification de la réception (service d'envoi)
         id: livrer
+        if: steps.jour.outputs.ecarte != 'oui'
         env:
           HL10_SERVICE_URL: ${{ secrets.HL10_SERVICE_URL }}
           HL10_SERVICE_JETON: ${{ secrets.HL10_SERVICE_JETON }}

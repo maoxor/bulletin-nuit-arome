@@ -17,6 +17,7 @@ contre 10 ms par passage sur l'offre gratuite de Workers. Le README du dossier d
 Usage (eccodes : `uv pip install eccodes eccodeslib` ; aucun autre paquet) :
   python bulletin_hl10.py calculer [--commune loudes] [--nuit AAAA-MM-JJ] [--sortie bulletin.json]
   python bulletin_hl10.py livrer bulletin.json [--temoin temoin.json]   (HL10_SERVICE_URL, HL10_SERVICE_JETON)
+  python bulletin_hl10.py ponctualite [--depuis AAAA-MM-JJ]   (gh connecté ; lancement et livraison par jour, 7095)
 """
 
 import argparse
@@ -501,6 +502,10 @@ def livrer(bulletin, url, jeton, ouvrir=urllib.request.urlopen, dormir=None, ess
     # plus récent). Le service vérifie avec le bulletin enregistré à l'envoi et rend sa référence : le témoin la garde.
     objet_envoye = (envoi.get("reference") or {}).get("objet") or bulletin["objet"]
     temoin |= {"objet_envoye": objet_envoye, "bulletin_recalcule_differe": objet_envoye != bulletin["objet"]}
+    # Tâche 7095 (relecture Codex) : heure de l'envoi initial de la nuit, rendue par le service même en « deja » ; c'est
+    # elle que mesure la ponctualité, jamais l'heure de l'artefact d'une revérification.
+    if envoye_le := (envoi.get("reference") or {}).get("envoye_le"):
+        temoin["envoye_le"] = envoye_le
     for _ in range(essais):
         dormir(pause)
         try:
@@ -580,66 +585,106 @@ def releve_livraisons(artefacts, aujourd_hui, adresse_masquee="", preuve="", *, 
     }  # fmt: skip
 
 
-# --- Ponctualité (tâche 7095) ------------------------------------------------------------------------------------------
+# --- Ponctualité (tâche 7095) -----------------------------------------------------------------------------------------
 # Constat du 12/12/2026 : les créneaux planifiés de 12:40 et 14:10 UTC sont partis vers 06:06 et 07:03 UTC le lendemain,
 # deux jours de suite. La sonde de disponibilité lance désormais le workflow à 13:45 (Paris) par `workflow_dispatch`,
-# entrée `origine: sonde`, que le titre de l'exécution porte (« Bulletin HL10 (sonde) » ; l'API des exécutions ne rend
-# pas les entrées). Un lancement manuel (« (manuel) ») n'est jamais une preuve de fonctionnement autonome.
-CRENEAU = time(13, 40)  # 12:40 UTC en hiver : heure visée du premier lancement
+# entrée `origine: sonde`, que le titre de l'exécution porte (« Bulletin HL10 (sonde) »). Relecture Codex de 7095 : le
+# titre seul ne prouve rien (un lancement manuel peut porter `origine=sonde`) ; une exécution n'est « de la sonde » que
+# rapprochée d'un lancement accepté par la sonde (`declenchements` de son /api/etat), et l'heure de livraison est celle
+# de l'ENVOI INITIAL rendue par le service d'envoi (`envoye_le`), jamais celle de l'artefact d'une revérification.
+CRENEAU = time(13, 45)  # lancement de la sonde (`heure_declenchement` du témoin HL10-BULLETIN)
 LIMITE_PONCTUELLE = time(15, 0)  # premier contrôle de la sonde (`heure_debut` du témoin HL10-BULLETIN)
+RAPPROCHEMENT = (timedelta(seconds=-60), timedelta(minutes=10))  # création de l'exécution autour du lancement accepté
+SONDE_ETAT = "https://sonde-disponibilite.portefeuille-ia.workers.dev/api/etat"
 RELEVE_PONCTUALITE = RELEVE.parent / "ponctualite-bulletin.json"
-
-
-def origine_execution(run):
-    if run.get("event") == "schedule":
-        return "schedule"
-    m = re.search(r"\((\w+)\)\s*$", run.get("display_title") or "")
-    return m.group(1) if m else "manuel"
-
-
-def executions_automatiques(runs):
-    """Numéros des exécutions de `main` lancées sans personne : planifiées, ou lancées par la sonde."""
-    return {r["id"] for r in runs if r.get("head_branch") == "main" and origine_execution(r) in ("schedule", "sonde")}
 
 
 def _paris(iso):
     return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(PARIS)
 
 
-def ponctualite(runs, artefacts, debut, fin):
-    """Par jour de Paris de `debut` à `fin` : premier lancement automatique à partir du créneau (13:40), son retard,
-    les lancements automatiques d'avant le créneau (créneaux retardés de la veille), l'heure de la première livraison
-    (artefact `-recu` d'une exécution automatique) ; à l'heure = lancé à partir du créneau et livré avant 15:00."""
-    automatiques = executions_automatiques(runs)
-    autos = sorted((r for r in runs if r["id"] in automatiques), key=lambda r: r["created_at"])
-    livres = {}
-    for a in artefacts:
-        m = _NOM.match(a["name"])
-        if m and m.group(2) == "recu" and not a.get("expired") and (a.get("workflow_run") or {}).get("id") in automatiques:
-            heure = _paris(a["created_at"])
-            if m.group(1) not in livres or heure < livres[m.group(1)][0]:
-                livres[m.group(1)] = (heure, a["workflow_run"]["id"])
+def lancement_de_la_sonde(runs, declenchement):
+    """Exécution `workflow_dispatch` de main, titrée « (sonde) », créée dans la fenêtre du lancement accepté."""
+    if not declenchement or not declenchement.get("ok"):
+        return None
+    le = _paris(declenchement["le"])
+    for r in sorted(runs, key=lambda r: r["created_at"]):
+        ecart = _paris(r["created_at"]) - le
+        if (r.get("event") == "workflow_dispatch" and r.get("head_branch") == "main"
+                and (r.get("display_title") or "").endswith("(sonde)")
+                and RAPPROCHEMENT[0] <= ecart <= RAPPROCHEMENT[1]):  # fmt: skip
+            return r
+    return None
+
+
+def executions_automatiques(runs, declenchements):
+    """Numéros des exécutions de `main` lancées sans personne : planifiées, ou rapprochées d'un lancement de la sonde."""
+    planifiees = {r["id"] for r in runs if r.get("head_branch") == "main" and r.get("event") == "schedule"}
+    sonde = {r["id"] for d in declenchements if (r := lancement_de_la_sonde(runs, d))}
+    return planifiees | sonde
+
+
+def ponctualite(runs, temoins, declenchements, debut, fin):
+    """Par jour de Paris de `debut` à `fin` : lancement de la sonde (création, démarrage, retard au démarrage depuis
+    13:45), exécutions planifiées parties avant (créneaux retardés), heure de l'envoi initial du bulletin de la nuit
+    (service d'envoi) et réception complète. À l'heure : démarré et envoyé entre 13:45 et 15:00, réception vue."""
+    par_jour = {d["jour"]: d for d in declenchements if d.get("ok")}
     jours, jour = [], debut
     while jour <= fin:
-        creneau = datetime.combine(jour, CRENEAU, PARIS)
-        du_jour = [(r, _paris(r["created_at"])) for r in autos if _paris(r["created_at"]).date() == jour]
-        apres = [(r, h) for r, h in du_jour if h >= creneau]
+        creneau, limite = datetime.combine(jour, CRENEAU, PARIS), datetime.combine(jour, LIMITE_PONCTUELLE, PARIS)
+        declenchement = par_jour.get(jour.isoformat())
+        r = lancement_de_la_sonde(runs, declenchement)
         lancement = None
-        if apres:
-            r, h = apres[0]
-            lancement = {"execution": r["id"], "origine": origine_execution(r), "a": h.strftime("%H:%M"),
-                         "retard_min": int((h - creneau).total_seconds() // 60)}  # fmt: skip
-        livre = livres.get(jour.isoformat())
-        a_l_heure = bool(lancement and livre and creneau <= livre[0] <= datetime.combine(jour, LIMITE_PONCTUELLE, PARIS))
-        jours.append({
-            "jour": jour.isoformat(), "lancement": lancement,
-            "matin": [{"execution": r["id"], "origine": origine_execution(r), "a": h.strftime("%H:%M")}
-                      for r, h in du_jour if h < creneau],
-            "livre_a": livre[0].strftime("%H:%M") if livre else None, "a_l_heure": a_l_heure,
-        })  # fmt: skip
+        if r:
+            demarre = _paris(r.get("run_started_at") or r["created_at"])
+            lancement = {"execution": r["id"], "declenche_a": _paris(declenchement["le"]).strftime("%H:%M"),
+                         "cree_a": _paris(r["created_at"]).strftime("%H:%M"), "demarre_a": demarre.strftime("%H:%M"),
+                         "retard_min": max(0, int((demarre - creneau).total_seconds() // 60))}  # fmt: skip
+        matin = [{"execution": x["id"], "origine": "schedule", "demarre_a": h.strftime("%H:%M")}
+                 for x in sorted(runs, key=lambda x: x["created_at"])
+                 if x.get("event") == "schedule" and x.get("head_branch") == "main"
+                 and (h := _paris(x.get("run_started_at") or x["created_at"])).date() == jour and h < creneau]  # fmt: skip
+        du_jour = [t for t in temoins if t.get("jour") == jour.isoformat()]
+        envois = [datetime.fromtimestamp(t["envoye_le"] / 1000, PARIS) for t in du_jour if t.get("envoye_le")]
+        envoi = min(envois) if envois else None
+        recu = any(t.get("reception") == "complet" for t in du_jour)
+        a_l_heure = bool(lancement and envoi and recu and creneau <= demarre <= limite and creneau <= envoi <= limite)
+        jours.append({"jour": jour.isoformat(), "declenchement": lancement and lancement["declenche_a"],
+                      "lancement": lancement, "matin": matin,
+                      "envoi_initial_a": envoi.strftime("%H:%M") if envoi else None, "recu": recu,
+                      "a_l_heure": a_l_heure})  # fmt: skip
         jour += timedelta(days=1)
     return {"tache": 7095, "creneau": CRENEAU.strftime("%H:%M"), "limite": LIMITE_PONCTUELLE.strftime("%H:%M"),
-            "jours_mesures": len(jours), "a_l_heure": sum(j["a_l_heure"] for j in jours), "jours": jours}  # fmt: skip
+            "jours_mesures": len(jours), "lancements_sonde": sum(bool(j["lancement"]) for j in jours),
+            "a_l_heure": sum(j["a_l_heure"] for j in jours), "jours": jours}  # fmt: skip
+
+
+def lire_declenchements(adresse=SONDE_ETAT, ouvrir=urllib.request.urlopen):
+    """Lancements de la sonde (`declenchements` de /api/etat, témoin HL10-BULLETIN) ; liste vide si la sonde ne répond
+    pas : aucun lancement n'est alors compté comme automatique (jamais un faux positif)."""
+    try:
+        with ouvrir(urllib.request.Request(adresse, headers={"User-Agent": AGENT}), timeout=30) as r:
+            etat = json.loads(r.read().decode())
+    except (OSError, ValueError) as erreur:
+        print(f"sonde injoignable ({type(erreur).__name__}) : lancements de la sonde non comptés", file=sys.stderr)
+        return []
+    return [d for d in etat.get("declenchements") or [] if d.get("controle") == "HL10-BULLETIN"]
+
+
+def temoin_de_l_artefact(artefact):
+    """Témoin (`temoin.json`) d'un artefact du dépôt public : nuit, transport, réception, `envoye_le` s'il est connu."""
+    import io
+    import subprocess
+    import zipfile
+
+    brut = subprocess.run(["gh", "api", f"repos/{DEPOT_PUBLIC}/actions/artifacts/{artefact['id']}/zip"],
+                          check=True, capture_output=True).stdout  # fmt: skip
+    with zipfile.ZipFile(io.BytesIO(brut)) as z:
+        if "temoin.json" not in z.namelist():
+            return None
+        t = json.loads(z.read("temoin.json"))
+    return {"execution": (artefact.get("workflow_run") or {}).get("id"), "jour": t.get("nuit"),
+            "transport": t.get("transport"), "reception": t.get("reception"), "envoye_le": t.get("envoye_le")}
 
 
 def main(argv=None):
@@ -669,18 +714,23 @@ def main(argv=None):
             return [json.loads(ligne) for ligne in sortie.splitlines() if ligne.strip()]
 
         artefacts = gh(f"repos/{DEPOT_PUBLIC}/actions/artifacts?per_page=100",
-                       f'.artifacts[] | select(.name | startswith("{PREFIXE_ARTEFACT}")) | {{name, expired, '
+                       f'.artifacts[] | select(.name | startswith("{PREFIXE_ARTEFACT}")) | {{id, name, expired, '
                        "created_at, workflow_run}")  # fmt: skip
         runs = gh(f"repos/{DEPOT_PUBLIC}/actions/workflows/bulletin-hl10.yml/runs?branch=main&per_page=100",
-                  ".workflow_runs[] | {id, event, display_title, head_branch, created_at, conclusion}")  # fmt: skip
+                  ".workflow_runs[] | {id, event, display_title, head_branch, created_at, run_started_at, conclusion}")
+        declenchements = lire_declenchements()
         if a.commande == "ponctualite":
             fin = datetime.now(PARIS).date()
-            mesure = ponctualite(runs, artefacts, a.depuis or fin - timedelta(days=4), fin)
+            debut = a.depuis or fin - timedelta(days=4)
+            temoins = [t for art in artefacts if not art.get("expired") and (m := _NOM.match(art["name"]))
+                       and debut.isoformat() <= m.group(1) <= fin.isoformat()
+                       and (t := temoin_de_l_artefact(art))]  # fmt: skip
+            mesure = ponctualite(runs, temoins, declenchements, debut, fin)
             RELEVE_PONCTUALITE.write_text(json.dumps(mesure, ensure_ascii=False, indent=1) + "\n")
             print(json.dumps(mesure, ensure_ascii=False))
             return 0
         releve = releve_livraisons(artefacts, datetime.now(PARIS).date(), a.adresse_masquee, a.preuve,
-                                   executions_planifiees=executions_automatiques(runs))  # fmt: skip
+                                   executions_planifiees=executions_automatiques(runs, declenchements))  # fmt: skip
         RELEVE.write_text(json.dumps(releve, ensure_ascii=False, indent=1) + "\n")
         print(json.dumps(releve, ensure_ascii=False))
         return 0
