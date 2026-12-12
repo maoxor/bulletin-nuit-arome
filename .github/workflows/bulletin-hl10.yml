@@ -24,12 +24,21 @@
 # Artefacts et journaux d'un dépôt public sont lisibles par tous : ils ne contiennent que le bulletin (données publiques)
 # et les témoins, jamais d'adresse (l'adresse de test vit dans les propriétés du service d'envoi).
 name: Bulletin HL10
+# Titre de l'exécution : « Bulletin HL10 (sonde) » quand la sonde de disponibilité la lance (tâche 7095 : l'ordonnanceur
+# de GitHub lançait les créneaux de 12:40 et 14:10 UTC vers 6-7 h UTC le lendemain) ; le relevé ne compte comme preuve
+# que les exécutions planifiées ou lancées par la sonde, jamais un lancement manuel (« (manuel) »).
+run-name: Bulletin HL10${{ inputs.origine && format(' ({0})', inputs.origine) || '' }}
 
 on:
   schedule:
     - cron: "40 12 * * *"  # 13 h 40 à Paris en hiver : réseau de 6 h UTC publié vers 10 h - 12 h UTC
     - cron: "10 14 * * *"  # rattrapage
   workflow_dispatch:
+    inputs:
+      origine:
+        description: "Qui lance : sonde (Cloudflare, chaque jour à 13:45 Paris) ou manuel"
+        type: string
+        default: manuel
 
 permissions:
   contents: read

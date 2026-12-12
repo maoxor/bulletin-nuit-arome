@@ -580,6 +580,68 @@ def releve_livraisons(artefacts, aujourd_hui, adresse_masquee="", preuve="", *, 
     }  # fmt: skip
 
 
+# --- Ponctualité (tâche 7095) ------------------------------------------------------------------------------------------
+# Constat du 12/12/2026 : les créneaux planifiés de 12:40 et 14:10 UTC sont partis vers 06:06 et 07:03 UTC le lendemain,
+# deux jours de suite. La sonde de disponibilité lance désormais le workflow à 13:45 (Paris) par `workflow_dispatch`,
+# entrée `origine: sonde`, que le titre de l'exécution porte (« Bulletin HL10 (sonde) » ; l'API des exécutions ne rend
+# pas les entrées). Un lancement manuel (« (manuel) ») n'est jamais une preuve de fonctionnement autonome.
+CRENEAU = time(13, 40)  # 12:40 UTC en hiver : heure visée du premier lancement
+LIMITE_PONCTUELLE = time(15, 0)  # premier contrôle de la sonde (`heure_debut` du témoin HL10-BULLETIN)
+RELEVE_PONCTUALITE = RELEVE.parent / "ponctualite-bulletin.json"
+
+
+def origine_execution(run):
+    if run.get("event") == "schedule":
+        return "schedule"
+    m = re.search(r"\((\w+)\)\s*$", run.get("display_title") or "")
+    return m.group(1) if m else "manuel"
+
+
+def executions_automatiques(runs):
+    """Numéros des exécutions de `main` lancées sans personne : planifiées, ou lancées par la sonde."""
+    return {r["id"] for r in runs if r.get("head_branch") == "main" and origine_execution(r) in ("schedule", "sonde")}
+
+
+def _paris(iso):
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone(PARIS)
+
+
+def ponctualite(runs, artefacts, debut, fin):
+    """Par jour de Paris de `debut` à `fin` : premier lancement automatique à partir du créneau (13:40), son retard,
+    les lancements automatiques d'avant le créneau (créneaux retardés de la veille), l'heure de la première livraison
+    (artefact `-recu` d'une exécution automatique) ; à l'heure = lancé à partir du créneau et livré avant 15:00."""
+    automatiques = executions_automatiques(runs)
+    autos = sorted((r for r in runs if r["id"] in automatiques), key=lambda r: r["created_at"])
+    livres = {}
+    for a in artefacts:
+        m = _NOM.match(a["name"])
+        if m and m.group(2) == "recu" and not a.get("expired") and (a.get("workflow_run") or {}).get("id") in automatiques:
+            heure = _paris(a["created_at"])
+            if m.group(1) not in livres or heure < livres[m.group(1)][0]:
+                livres[m.group(1)] = (heure, a["workflow_run"]["id"])
+    jours, jour = [], debut
+    while jour <= fin:
+        creneau = datetime.combine(jour, CRENEAU, PARIS)
+        du_jour = [(r, _paris(r["created_at"])) for r in autos if _paris(r["created_at"]).date() == jour]
+        apres = [(r, h) for r, h in du_jour if h >= creneau]
+        lancement = None
+        if apres:
+            r, h = apres[0]
+            lancement = {"execution": r["id"], "origine": origine_execution(r), "a": h.strftime("%H:%M"),
+                         "retard_min": int((h - creneau).total_seconds() // 60)}  # fmt: skip
+        livre = livres.get(jour.isoformat())
+        a_l_heure = bool(lancement and livre and creneau <= livre[0] <= datetime.combine(jour, LIMITE_PONCTUELLE, PARIS))
+        jours.append({
+            "jour": jour.isoformat(), "lancement": lancement,
+            "matin": [{"execution": r["id"], "origine": origine_execution(r), "a": h.strftime("%H:%M")}
+                      for r, h in du_jour if h < creneau],
+            "livre_a": livre[0].strftime("%H:%M") if livre else None, "a_l_heure": a_l_heure,
+        })  # fmt: skip
+        jour += timedelta(days=1)
+    return {"tache": 7095, "creneau": CRENEAU.strftime("%H:%M"), "limite": LIMITE_PONCTUELLE.strftime("%H:%M"),
+            "jours_mesures": len(jours), "a_l_heure": sum(j["a_l_heure"] for j in jours), "jours": jours}  # fmt: skip
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sous = p.add_subparsers(dest="commande", required=True)
@@ -595,8 +657,10 @@ def main(argv=None):
     )
     r.add_argument("--adresse-masquee", default="", help="adresse de test masquée (e…@…), jamais en clair")
     r.add_argument("--preuve", default="", help="copie reçue du bulletin, fichier de releves/")
+    t = sous.add_parser("ponctualite", help="écrit releves/ponctualite-bulletin.json (lancement et livraison par jour)")
+    t.add_argument("--depuis", type=date.fromisoformat, default=None, help="premier jour mesuré (défaut : J-4)")
     a = p.parse_args(argv)
-    if a.commande == "releve":
+    if a.commande in ("releve", "ponctualite"):
         import subprocess  # seulement pour le relevé
 
         def gh(chemin, filtre):
@@ -606,11 +670,17 @@ def main(argv=None):
 
         artefacts = gh(f"repos/{DEPOT_PUBLIC}/actions/artifacts?per_page=100",
                        f'.artifacts[] | select(.name | startswith("{PREFIXE_ARTEFACT}")) | {{name, expired, '
-                       "workflow_run}")  # fmt: skip
-        planifiees = set(gh(f"repos/{DEPOT_PUBLIC}/actions/workflows/bulletin-hl10.yml/runs?event=schedule&branch=main"
-                            "&per_page=100", ".workflow_runs[] | .id"))  # fmt: skip
+                       "created_at, workflow_run}")  # fmt: skip
+        runs = gh(f"repos/{DEPOT_PUBLIC}/actions/workflows/bulletin-hl10.yml/runs?branch=main&per_page=100",
+                  ".workflow_runs[] | {id, event, display_title, head_branch, created_at, conclusion}")  # fmt: skip
+        if a.commande == "ponctualite":
+            fin = datetime.now(PARIS).date()
+            mesure = ponctualite(runs, artefacts, a.depuis or fin - timedelta(days=4), fin)
+            RELEVE_PONCTUALITE.write_text(json.dumps(mesure, ensure_ascii=False, indent=1) + "\n")
+            print(json.dumps(mesure, ensure_ascii=False))
+            return 0
         releve = releve_livraisons(artefacts, datetime.now(PARIS).date(), a.adresse_masquee, a.preuve,
-                                   executions_planifiees=planifiees)  # fmt: skip
+                                   executions_planifiees=executions_automatiques(runs))  # fmt: skip
         RELEVE.write_text(json.dumps(releve, ensure_ascii=False, indent=1) + "\n")
         print(json.dumps(releve, ensure_ascii=False))
         return 0
